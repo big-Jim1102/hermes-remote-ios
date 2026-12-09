@@ -2,10 +2,11 @@
 
 A small SwiftUI app for controlling a [Hermes Agent](https://github.com/NousResearch/hermes-agent) that runs on your own PC.
 
-- Streaming chat with live tool activity
-- Approve / deny risky commands from the phone
-- Chat list and history (API-server sessions)
+- **Same chats as Hermes Desktop:** open any desktop, terminal or phone chat and keep going. The phone attaches to the live session (the protocol Desktop uses), so both devices stay in sync.
+- Streaming replies with live tool activity
+- Approve or deny risky commands, and answer Hermes's questions from the phone
 - Stop a running turn
+- New chats started on the phone show up in the Desktop sidebar
 
 ## Security model
 
@@ -13,7 +14,7 @@ The IPA contains **no** server address, keys or tokens. You pair it with your ow
 
 1. **App lock:** Face ID, Touch ID or the phone passcode every time the app opens.
 2. **Cloudflare Access service token:** Cloudflare's edge blocks any request without it before it reaches the PC.
-3. **Hermes `API_SERVER_KEY`:** Hermes itself checks the bearer key.
+3. **Hermes credentials:** `API_SERVER_KEY` for the REST API, and the deployment session token (`HERMES_DASHBOARD_SESSION_TOKEN`) for the live socket. Hermes checks both itself.
 4. **HTTPS only:** the app refuses non-`https://` servers. Credentials stay in the Keychain with `WhenUnlockedThisDeviceOnly`, so they never sync to iCloud or restore onto another device.
 
 Without your own PC's tokens, the app can't connect to anything.
@@ -36,4 +37,5 @@ scripts/release.sh 1.0.1 "notes"   # unsigned IPA → GitHub release + SideStore
 ## PC side
 
 - Hermes API server on `127.0.0.1:8642`, turned on by `API_SERVER_KEY` in `~/.hermes/.env`.
-- `cloudflared` tunnel `hermes` sends `hermes.dttech.ca` → `127.0.0.1:8642`, with a Cloudflare Access app (service-token policy) in front of it.
+- Gateway Webapp listener on `127.0.0.1:9120` (`webapp.enabled`, `webapp.public_url: https://hermes.dttech.ca`), gated by `HERMES_DASHBOARD_SESSION_TOKEN`. Only `/api/ws` is routed to it, and the Webapp UI isn't built or reachable.
+- `cloudflared` tunnel `hermes`: `hermes.dttech.ca/api/ws` → `127.0.0.1:9120`, and everything else → `127.0.0.1:8642`. A Cloudflare Access app (service-token policy) sits in front, and cloudflared checks the Access JWT too.

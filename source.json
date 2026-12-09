@@ -11,11 +11,20 @@
       "bundleIdentifier": "ca.dttech.HermesRemote",
       "developerName": "Dalton",
       "subtitle": "Chat with and approve actions for your home Hermes Agent.",
-      "localizedDescription": "A remote control for a Hermes Agent running on your own PC. Streaming chat, live tool activity, approve or deny risky commands, and chat history. Pairs with your PC by QR code; keys stay in the iPhone Keychain and the app locks with Face ID / Touch ID / passcode.",
+      "localizedDescription": "A remote control for a Hermes Agent running on your own PC. Opens the same live chats as Hermes Desktop, so you can start a chat on your PC, continue it on your phone and pick it back up on the PC. Streaming replies, live tool activity, approvals and stop. Pairs with your PC by QR code; keys stay in the iPhone Keychain and the app locks with Face ID / Touch ID / passcode.",
       "iconURL": "https://raw.githubusercontent.com/big-Jim1102/hermes-remote-ios/main/Resources/AppIcon.png",
       "tintColor": "#FABD40",
       "category": "utilities",
       "versions": [
+        {
+          "version": "2.0.0",
+          "buildVersion": "5",
+          "date": "2026-12-09",
+          "localizedDescription": "Live chats: every chat opens on the same live session as Hermes Desktop. Continue a PC chat on your phone and pick it back up on the PC, with both devices updating live. New phone chats appear in the Desktop sidebar. Answer Hermes's questions from the phone. Re-pair once after updating (run hermes-remote-pair again).",
+          "downloadURL": "https://github.com/big-Jim1102/hermes-remote-ios/releases/download/v2.0.0/HermesRemote.ipa",
+          "size": 1379662,
+          "minOSVersion": "17.0"
+        },
         {
           "version": "1.1.0",
           "buildVersion": "3",
