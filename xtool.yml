@@ -1,0 +1,4 @@
+version: 1
+bundleID: ca.dttech.HermesRemote
+infoPath: Info.plist
+iconPath: Resources/AppIcon.png

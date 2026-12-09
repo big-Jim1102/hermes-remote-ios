@@ -1,0 +1,29 @@
+{
+  "name": "Hermes Remote",
+  "identifier": "ca.dttech.hermesremote.source",
+  "subtitle": "Control your home Hermes Agent from your iPhone.",
+  "sourceURL": "https://raw.githubusercontent.com/big-Jim1102/hermes-remote-ios/main/source.json",
+  "iconURL": "https://raw.githubusercontent.com/big-Jim1102/hermes-remote-ios/main/Resources/AppIcon.png",
+  "tintColor": "#FABD40",
+  "apps": [
+    {
+      "name": "Hermes Remote",
+      "bundleIdentifier": "ca.dttech.HermesRemote",
+      "developerName": "Dalton",
+      "subtitle": "Chat with and approve actions for your home Hermes Agent.",
+      "localizedDescription": "A remote control for a Hermes Agent running on your own PC. Streaming chat, live tool activity, approve or deny risky commands, and chat history. Pairs with your PC by QR code; keys stay in the iPhone Keychain and the app locks with Face ID / Touch ID / passcode.",
+      "iconURL": "https://raw.githubusercontent.com/big-Jim1102/hermes-remote-ios/main/Resources/AppIcon.png",
+      "tintColor": "#FABD40",
+      "category": "utilities",
+      "versions": [],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "Scan the pairing QR code shown on your PC.",
+          "NSFaceIDUsageDescription": "Unlock Hermes Remote."
+        }
+      }
+    }
+  ],
+  "news": []
+}
