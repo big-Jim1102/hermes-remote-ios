@@ -74,7 +74,7 @@ struct SessionsView: View {
             .searchable(text: $search, prompt: "Search chats")
             .navigationTitle("Hermes")
             .navigationDestination(for: SessionInfo.self) { s in
-                ChatView(session: s, api: state.api!)
+                ChatView(session: s, api: state.api!, gateway: state.gateway)
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -120,15 +120,24 @@ struct SessionsView: View {
         }
     }
 
+    /// New chats are created live on the gateway (like Hermes Desktop does), so they show up in
+    /// the Desktop sidebar and can be continued there.
     private func newChat() {
-        guard let api = state.api else { return }
+        guard let gateway = state.gateway else { return }
         Task {
             do {
-                let s = try await api.createSession()
+                let r = try await gateway.call("session.create", [
+                    "request_id": UUID().uuidString.lowercased(), "source": "gui",
+                ], timeout: 45)
+                guard let id = (r["stored_session_id"] as? String) ?? (r["session_id"] as? String) else {
+                    throw GatewayError(code: 0, message: "No session id returned")
+                }
+                let s = SessionInfo(id: id, title: nil, preview: nil, lastActive: Date().timeIntervalSince1970,
+                                    messageCount: 0, source: "local")
                 sessions.insert(s, at: 0)
                 path.append(s)
             } catch {
-                self.error = error.localizedDescription
+                self.error = "Couldn't start a chat: \(error.localizedDescription)"
             }
         }
     }

@@ -8,13 +8,17 @@ struct Credentials: Codable, Equatable {
     var cfClientId: String   // Cloudflare Access service token ID   (layer 1: device token)
     var cfClientSecret: String
     var apiKey: String       // Hermes API_SERVER_KEY                (layer 2: Hermes checks it)
+    var wsToken: String?     // Gateway session token for the live connection (v2 pairing)
 
     enum CodingKeys: String, CodingKey {
         case url
         case cfClientId = "cf_id"
         case cfClientSecret = "cf_secret"
         case apiKey = "key"
+        case wsToken = "ws"
     }
+
+    var hasLiveToken: Bool { !(wsToken ?? "").isEmpty }
 
     var baseURL: URL? {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -31,7 +35,7 @@ struct Credentials: Codable, Equatable {
         let creds: Credentials
         do { creds = try JSONDecoder().decode(Credentials.self, from: data) } catch { throw PairingError.invalid }
         guard creds.baseURL != nil else { throw PairingError.notHTTPS }
-        guard !creds.apiKey.isEmpty, !creds.cfClientId.isEmpty, !creds.cfClientSecret.isEmpty else {
+        guard !creds.apiKey.isEmpty, !creds.cfClientId.isEmpty, !creds.cfClientSecret.isEmpty, creds.hasLiveToken else {
             throw PairingError.missingFields
         }
         return creds

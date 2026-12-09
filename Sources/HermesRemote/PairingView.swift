@@ -73,6 +73,10 @@ struct PairingView: View {
         Task {
             do {
                 _ = try await HermesAPI(creds: creds).checkConnection()
+                // Also prove the live connection (the one Hermes Desktop uses) accepts us.
+                let probe = GatewaySocket(creds: creds)
+                defer { probe.disconnect() }
+                _ = try await probe.call("session.list", ["limit": 1], timeout: 20)
                 try state.pair(creds)
             } catch {
                 self.error = "Couldn't connect: \(error.localizedDescription)"

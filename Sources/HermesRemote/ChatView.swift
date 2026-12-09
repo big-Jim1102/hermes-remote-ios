@@ -6,6 +6,7 @@ struct ChatItem: Identifiable, Equatable {
         case assistant
         case tool(name: String, state: ToolState)
         case approval(PendingApproval)
+        case clarify(PendingClarify)
         case notice
         case error
     }
@@ -15,47 +16,115 @@ struct ChatItem: Identifiable, Equatable {
     var kind: Kind
     var text: String
     var callId: String? = nil
-    var started = Date()
 }
 
+struct PendingClarify: Equatable {
+    let promptId: String
+    let generation: Int?
+    let question: String
+    let choices: [String]
+}
+
+/// One chat screen. Every chat (desktop, terminal, phone) is opened LIVE through the gateway
+/// socket — the same session Hermes Desktop shows, so a conversation continues across devices.
+/// Old API-server phone chats the gateway won't resume fall back to the /v1/runs path.
 @MainActor
 final class ChatModel: ObservableObject {
     @Published var items: [ChatItem] = []
     @Published var running = false
     @Published var status: String?
     @Published var loadingHistory = false
+    @Published var liveState: String?
 
     let api: HermesAPI
+    let gateway: GatewaySocket?
     var session: SessionInfo
-    private var runId: String?
-    private var streamTask: Task<Void, Never>?
+
+    // Live (gateway) state
+    private var runtimeId: String?
+    private var generation: Int?
+    private var listener: UUID?
+    private var reconnectListener: UUID?
     private var assistantIndex: Int?
+    private var turnFromHere = false
+
+    // Legacy /v1/runs state
+    private var legacyRunId: String?
     private var sawTerminal = false
 
-    init(api: HermesAPI, session: SessionInfo) {
+    init(api: HermesAPI, gateway: GatewaySocket?, session: SessionInfo) {
         self.api = api
+        self.gateway = gateway
         self.session = session
     }
 
-    func loadHistory() async {
-        guard items.isEmpty else { return }
+    func close() {
+        if let l = listener { gateway?.remove(l) }
+        if let r = reconnectListener { gateway?.remove(r) }
+        listener = nil
+        reconnectListener = nil
+    }
+
+    // MARK: Open
+
+    func open() async {
+        guard listener == nil else { return }
         loadingHistory = true
-        defer { loadingHistory = false }
+        await reloadHistory()
+        loadingHistory = false
+        await attachLive()
+    }
+
+    private func reloadHistory() async {
         do {
+            var rows: [ChatItem] = []
             if let origin = Continuations.origin(of: session.id) {
-                // Phone copy of a PC chat: show the PC transcript first, then this copy's turns.
-                let pc = try await api.messages(origin)
-                items = pc.map(Self.item) + [ChatItem(kind: .notice, text: "Continued on phone")]
-                items += try await api.messages(session.id).map(Self.item)
-            } else {
-                items = try await api.messages(session.id).map(Self.item)
-                if !session.isPhoneChat && !items.isEmpty {
-                    items.append(ChatItem(kind: .notice,
-                        text: "\(session.sourceLabel) chat — sending a message continues it on your phone as a copy."))
-                }
+                rows = try await api.messages(origin).map(Self.item) + [ChatItem(kind: .notice, text: "Continued on phone")]
             }
+            rows += try await api.messages(session.id).map(Self.item)
+            // Keep live cards (approvals / questions) that aren't part of the transcript.
+            let cards = items.filter {
+                if case .approval = $0.kind { return true }
+                if case .clarify = $0.kind { return true }
+                return false
+            }
+            items = rows + cards
+            assistantIndex = nil
         } catch {
             items.append(ChatItem(kind: .error, text: error.localizedDescription))
+        }
+    }
+
+    private func attachLive() async {
+        guard let gateway else { return }
+        listener = gateway.onEvent { [weak self] ev in self?.handleLive(ev) }
+        reconnectListener = gateway.onReconnect { [weak self] in
+            guard let self, self.runtimeId != nil else { return }
+            Task { await self.resume(refresh: true) }
+        }
+        await resume(refresh: false)
+    }
+
+    private func resume(refresh: Bool) async {
+        guard let gateway else { return }
+        do {
+            liveState = "Connecting…"
+            let r = try await gateway.call("session.resume", ["session_id": session.id, "omit_messages": true], timeout: 45)
+            runtimeId = r["session_id"] as? String
+            generation = r["execution_generation"] as? Int
+            liveState = nil
+            let isRunning = (r["running"] as? Bool) ?? false
+            running = isRunning
+            status = isRunning ? "Working on your PC…" : nil
+            for p in (r["prompts"] as? [[String: Any]]) ?? [] { addPrompt(p, generation: generation) }
+            if refresh { await reloadHistory() }
+        } catch {
+            runtimeId = nil
+            if session.isPhoneChat {
+                liveState = nil   // old API-server chat: the legacy path still works
+            } else {
+                liveState = "Live connection failed: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -67,186 +136,207 @@ final class ChatModel: ObservableObject {
         }
     }
 
+    // MARK: Send / stop / answer
+
     func send(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !running else { return }
-        let isFirst = !items.contains { $0.kind == .user }
         items.append(ChatItem(kind: .user, text: trimmed))
         running = true
         status = "Sending…"
-        sawTerminal = false
         assistantIndex = nil
-        streamTask = Task {
-            do {
-                // A PC chat can't take new turns over the API: continue it as a phone copy that
-                // carries the PC transcript as context. The PC chat itself is never modified.
-                if !session.isPhoneChat {
-                    let originId = session.id
-                    let copy = try await api.createSession(title: "📱 " + String(session.displayTitle.prefix(60)))
-                    Continuations.set(copy.id, origin: originId)
-                    session = copy
-                    items.insert(ChatItem(kind: .notice, text: "Continuing on your phone as a copy — the PC chat is unchanged."),
-                                 at: max(items.count - 1, 0))
-                } else if isFirst && (session.title ?? "").isEmpty {
-                    let title = String(trimmed.prefix(48))
-                    try? await api.renameSession(session.id, title: title)
-                    session.title = title
-                }
-                let history = try await continuationHistory()
-                let id = try await api.startRun(sessionId: session.id, input: trimmed, history: history)
-                runId = id
-                status = "Thinking…"
-                try await consume(runId: id)
-                if !sawTerminal { try await pollUntilDone(runId: id) }
-            } catch is CancellationError {
-            } catch {
-                if let id = runId, !sawTerminal, (try? await pollUntilDone(runId: id)) != nil {
-                    // Stream dropped (network change) but the run finished on the PC; poll recovered it.
-                } else {
-                    items.append(ChatItem(kind: .error, text: error.localizedDescription))
+        if let rid = runtimeId, let gateway {
+            turnFromHere = true
+            Task {
+                do {
+                    _ = try await gateway.call("prompt.submit", [
+                        "session_id": rid, "text": trimmed, "submission_id": UUID().uuidString.lowercased(),
+                    ])
+                    if status == "Sending…" { status = "Thinking…" }
+                } catch {
+                    items.append(ChatItem(kind: .error, text: "Send failed: \(error.localizedDescription)"))
+                    running = false
+                    status = nil
+                    turnFromHere = false
                 }
             }
+        } else if session.isPhoneChat {
+            legacySend(trimmed)
+        } else {
+            items.append(ChatItem(kind: .error, text: liveState ?? "Not connected to your PC."))
             running = false
             status = nil
-            runId = nil
         }
-    }
-
-    /// For a phone copy of a PC chat: PC transcript + this copy's own turns, as text-only context.
-    /// Hermes doesn't store history passed with a run, so it's rebuilt and resent every turn.
-    /// Capped to the most recent ~150k characters so long PC chats still fit the model's context.
-    private func continuationHistory() async throws -> [[String: String]]? {
-        guard let origin = Continuations.origin(of: session.id) else { return nil }
-        var msgs = try await api.messages(origin)
-        msgs += (try? await api.messages(session.id)) ?? []
-        // Text-only context. Tool results are folded in (truncated) as assistant notes so the model
-        // knows what actually ran; consecutive same-role turns are merged so roles alternate.
-        var history: [[String: String]] = []
-        for m in msgs {
-            let role: String
-            let text: String
-            switch m.role {
-            case "user": role = "user"; text = m.text
-            case "assistant": role = "assistant"; text = m.text
-            case "tool":
-                role = "assistant"
-                let body = m.text.count > 1500 ? String(m.text.prefix(1500)) + " …[truncated]" : m.text
-                text = "[\(m.toolName ?? "tool") result]\n" + body
-            default: continue
-            }
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            if let last = history.last, last["role"] == role {
-                history[history.count - 1]["content"] = (last["content"] ?? "") + "\n\n" + text
-            } else {
-                history.append(["role": role, "content": text])
-            }
-        }
-        var total = 0
-        var keepFrom = history.count
-        for i in stride(from: history.count - 1, through: 0, by: -1) {
-            total += history[i]["content"]?.count ?? 0
-            if total > 150_000 { break }
-            keepFrom = i
-        }
-        history = Array(history[keepFrom...])
-        // Must start with a user turn.
-        while let first = history.first, first["role"] != "user" { history.removeFirst() }
-        return history
     }
 
     func stop() {
-        guard let id = runId else { return }
         status = "Stopping…"
-        Task { try? await api.stopRun(id) }
+        if let rid = runtimeId, let gateway {
+            var params: [String: Any] = ["session_id": rid]
+            if let g = generation { params["execution_generation"] = g }
+            Task {
+                do { _ = try await gateway.call("session.interrupt", params) } catch {
+                    items.append(ChatItem(kind: .error, text: "Stop failed: \(error.localizedDescription)"))
+                }
+            }
+        } else if let id = legacyRunId {
+            Task { try? await api.stopRun(id) }
+        }
     }
 
     func answer(_ approval: PendingApproval, choice: String) {
-        if let idx = items.firstIndex(where: { $0.kind == .approval(approval) }) {
-            let verb = choice == "deny" ? "Denied" : choice == "once" ? "Approved once" :
-                       choice == "session" ? "Approved for this chat" : "Always approved"
-            items[idx] = ChatItem(kind: .notice, text: "\(verb): \(approval.command)")
-        }
+        replaceCard(where: { if case .approval(let a) = $0.kind { return a == approval }; return false },
+                    with: "\(Self.verb(choice)): \(approval.command)")
         status = "Working…"
         Task {
-            do { try await api.respondApproval(approval, choice: choice) } catch {
+            do {
+                if let rid = runtimeId, let gateway, let pid = approval.requestId {
+                    _ = try await gateway.call("approval.respond", [
+                        "session_id": rid, "prompt_id": pid, "choice": choice,
+                        "execution_generation": approval.generation ?? generation ?? 0,
+                    ])
+                } else {
+                    try await api.respondApproval(approval, choice: choice)
+                }
+            } catch {
                 items.append(ChatItem(kind: .error, text: "Approval failed: \(error.localizedDescription)"))
             }
         }
     }
 
-    private func consume(runId: String) async throws {
-        for try await ev in api.events(runId: runId) {
-            handle(ev, runId: runId)
+    func answer(_ q: PendingClarify, with text: String) {
+        replaceCard(where: { if case .clarify(let c) = $0.kind { return c == q }; return false },
+                    with: "Answered: \(text.isEmpty ? "(skipped)" : text)")
+        guard let rid = runtimeId, let gateway else { return }
+        Task {
+            do {
+                _ = try await gateway.call("clarify.respond", [
+                    "session_id": rid, "prompt_id": q.promptId, "answer": text,
+                    "execution_generation": q.generation ?? generation ?? 0,
+                ])
+            } catch {
+                items.append(ChatItem(kind: .error, text: "Answer failed: \(error.localizedDescription)"))
+            }
         }
     }
 
-    private func pollUntilDone(runId: String) async throws {
-        for _ in 0..<900 {   // up to ~30 min
-            let s = try await api.runStatus(runId)
-            let st = s["status"] as? String ?? ""
-            if st == "waiting_for_approval", !items.contains(where: { if case .approval = $0.kind { return true }; return false }) {
-                if let a = await api.pendingApproval(runId: runId, fallback: nil) {
-                    items.append(ChatItem(kind: .approval(a), text: ""))
+    private static func verb(_ choice: String) -> String {
+        switch choice {
+        case "deny": return "Denied"
+        case "once": return "Approved once"
+        case "session": return "Approved for this chat"
+        default: return "Always approved"
+        }
+    }
+
+    private func replaceCard(where match: (ChatItem) -> Bool, with notice: String) {
+        if let idx = items.firstIndex(where: match) {
+            items[idx] = ChatItem(kind: .notice, text: notice)
+        }
+    }
+
+    // MARK: Live events
+
+    private func addPrompt(_ p: [String: Any], generation gen: Int?) {
+        guard let pid = (p["prompt_id"] as? String) ?? (p["request_id"] as? String) else { return }
+        let kind = (p["kind"] as? String) ?? (p["question"] != nil ? "clarify" : "approval")
+        let exists = items.contains { item in
+            switch item.kind {
+            case .approval(let a): return a.requestId == pid
+            case .clarify(let c): return c.promptId == pid
+            default: return false
+            }
+        }
+        guard !exists else { return }
+        if kind == "clarify" {
+            items.append(ChatItem(kind: .clarify(PendingClarify(
+                promptId: pid, generation: (p["execution_generation"] as? Int) ?? gen,
+                question: (p["question"] as? String) ?? "Hermes has a question",
+                choices: (p["choices"] as? [String]) ?? [])), text: ""))
+        } else {
+            items.append(ChatItem(kind: .approval(PendingApproval(
+                runId: "", requestId: pid, generation: (p["execution_generation"] as? Int) ?? gen,
+                command: (p["command"] as? String) ?? "", description: (p["description"] as? String) ?? "",
+                choices: (p["choices"] as? [String]) ?? ["once", "session", "deny"])), text: ""))
+        }
+        status = "Waiting for you"
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+    }
+
+    private func handleLive(_ ev: GatewayEvent) {
+        guard let rid = runtimeId, ev.sessionId == rid else { return }
+        if let g = ev.generation { generation = g }
+        switch ev.type {
+        case "message.start":
+            running = true
+            if status == nil || status == "Sending…" { status = "Thinking…" }
+            if !turnFromHere {
+                // A turn started from the PC: pull its user message in.
+                Task {
+                    await reloadHistory()
+                    running = true
+                    status = "Working on your PC…"
                 }
             }
-            if ["completed", "failed", "cancelled", "interrupted"].contains(st) {
-                finish(status: st, output: s["output"] as? String, error: s["error"] as? String)
-                return
-            }
-            try await Task.sleep(nanoseconds: 2_000_000_000)
-        }
-    }
-
-    private func handle(_ ev: RunEvent, runId: String) {
-        switch ev.name {
-        case "run.queued":
-            status = "Queued…"
-        case "run.started", "message.started":
-            status = "Thinking…"
+        case "thinking.delta":
+            if let t = ev.string("text"), !t.isEmpty { status = t }
         case "message.delta":
-            if let d = ev.string("delta") { appendAssistant(d) }
-            status = "Writing…"
-        case "message.interim":
-            if (ev.fields["already_streamed"] as? Bool) != true, let t = ev.string("text") {
-                items.append(ChatItem(kind: .assistant, text: t))
-                assistantIndex = nil
+            if let d = ev.string("text"), !d.isEmpty {
+                appendAssistant(d)
+                status = "Writing…"
             }
-        case "tool.started":
-            let name = ev.string("tool") ?? "tool"
-            items.append(ChatItem(kind: .tool(name: name, state: .running), text: ev.string("preview") ?? "",
-                                  callId: ev.string("tool_call_id")))
+        case "tool.start":
+            let name = ev.string("name") ?? ev.string("tool_name") ?? "tool"
+            items.append(ChatItem(kind: .tool(name: name, state: .running), text: ev.string("context") ?? "",
+                                  callId: ev.string("tool_id") ?? ev.string("tool_call_id")))
             assistantIndex = nil
             status = "Running \(name)…"
-        case "tool.completed", "tool.failed":
-            let failed = ev.name == "tool.failed" || (ev.fields["error"] as? Bool) == true
-            let callId = ev.string("tool_call_id")
-            let name = ev.string("tool")
+        case "tool.complete":
+            let callId = ev.string("tool_id") ?? ev.string("tool_call_id")
+            let failed = (ev.payload["is_error"] as? Bool) == true
             if let idx = items.lastIndex(where: { item in
-                guard case .tool(let n, .running) = item.kind else { return false }
-                if let callId, let c = item.callId { return c == callId }
-                return name == nil || n == name
+                guard case .tool(_, .running) = item.kind else { return false }
+                return callId == nil || item.callId == callId
             }), case .tool(let n, _) = items[idx].kind {
                 items[idx].kind = .tool(name: n, state: failed ? .failed : .done)
             }
             status = "Thinking…"
-        case "approval.request":
-            status = "Waiting for your approval"
-            Task {
-                if let a = await api.pendingApproval(runId: runId, fallback: ev) {
-                    items.append(ChatItem(kind: .approval(a), text: ""))
-                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        case "approval.request", "clarify.request":
+            var p = ev.payload
+            p["kind"] = ev.type == "clarify.request" ? "clarify" : "approval"
+            addPrompt(p, generation: ev.generation)
+        case let t where t.hasSuffix(".settled"):
+            if let pid = ev.string("prompt_id") {
+                items.removeAll { item in
+                    switch item.kind {
+                    case .approval(let a): return a.requestId == pid
+                    case .clarify(let c): return c.promptId == pid
+                    default: return false
+                    }
                 }
             }
-        case "approval.responded":
-            items.removeAll { if case .approval = $0.kind { return true }; return false }
         case "subagent.start":
             items.append(ChatItem(kind: .notice, text: "Started a sub-agent"))
-        case "run.completed":
-            finish(status: "completed", output: ev.string("output"), error: nil)
-        case "run.failed":
-            finish(status: "failed", output: ev.string("output"), error: ev.string("error"))
-        case "run.cancelled", "run.interrupted":
-            finish(status: "cancelled", output: nil, error: ev.string("error"))
+        case "error":
+            if let m = ev.string("message") ?? ev.string("text") { items.append(ChatItem(kind: .error, text: m)) }
+        case "message.complete":
+            let outcome = ev.string("outcome") ?? ev.string("status") ?? ""
+            for i in items.indices {
+                if case .tool(let n, .running) = items[i].kind { items[i].kind = .tool(name: n, state: .done) }
+            }
+            if let final = ev.string("text"), !final.isEmpty {
+                if let i = assistantIndex, i < items.count { items[i].text = final } else {
+                    items.append(ChatItem(kind: .assistant, text: final))
+                }
+            }
+            if outcome == "cancelled" || outcome == "interrupted" { items.append(ChatItem(kind: .notice, text: "Stopped.")) }
+            if outcome == "failed", let e = ev.string("error") { items.append(ChatItem(kind: .error, text: e)) }
+            running = false
+            status = nil
+            assistantIndex = nil
+            turnFromHere = false
+            // Settle onto the stored transcript (also picks up anything typed on the PC).
+            Task { await reloadHistory() }
         default:
             break
         }
@@ -261,23 +351,83 @@ final class ChatModel: ObservableObject {
         }
     }
 
-    private func finish(status st: String, output: String?, error: String?) {
-        sawTerminal = true
-        items.removeAll { if case .approval = $0.kind { return true }; return false }
-        // Any tool still marked running is done now.
-        for i in items.indices { if case .tool(let n, .running) = items[i].kind { items[i].kind = .tool(name: n, state: .done) } }
-        let streamed = assistantIndex.map { items[$0].text } ?? ""
-        if let out = output, !out.isEmpty, streamed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            items.append(ChatItem(kind: .assistant, text: out))
-        } else if let i = assistantIndex, let out = output, !out.isEmpty, out.count > streamed.count {
-            items[i].text = out   // deltas can lag the final answer; trust the server's final text
+    // MARK: Legacy /v1/runs path (old API-server phone chats only)
+
+    private func legacySend(_ text: String) {
+        sawTerminal = false
+        Task {
+            do {
+                let history = try await continuationHistory()
+                let id = try await api.startRun(sessionId: session.id, input: text, history: history)
+                legacyRunId = id
+                status = "Thinking…"
+                for try await ev in api.events(runId: id) { handleLegacy(ev, runId: id) }
+                if !sawTerminal { await reloadHistory() }
+            } catch {
+                items.append(ChatItem(kind: .error, text: error.localizedDescription))
+            }
+            running = false
+            status = nil
+            legacyRunId = nil
         }
-        switch st {
-        case "failed": items.append(ChatItem(kind: .error, text: error ?? "The run failed."))
-        case "cancelled", "interrupted": items.append(ChatItem(kind: .notice, text: error ?? "Stopped."))
+    }
+
+    private func handleLegacy(_ ev: RunEvent, runId: String) {
+        switch ev.name {
+        case "message.delta":
+            if let d = ev.string("delta") { appendAssistant(d) }
+        case "tool.started":
+            items.append(ChatItem(kind: .tool(name: ev.string("tool") ?? "tool", state: .running),
+                                  text: ev.string("preview") ?? "", callId: ev.string("tool_call_id")))
+            assistantIndex = nil
+        case "tool.completed", "tool.failed":
+            if let idx = items.lastIndex(where: { if case .tool(_, .running) = $0.kind { return true }; return false }),
+               case .tool(let n, _) = items[idx].kind {
+                items[idx].kind = .tool(name: n, state: ev.name == "tool.failed" ? .failed : .done)
+            }
+        case "approval.request":
+            Task {
+                if let a = await api.pendingApproval(runId: runId, fallback: ev) {
+                    items.append(ChatItem(kind: .approval(a), text: ""))
+                }
+            }
+        case "run.completed", "run.failed", "run.cancelled", "run.interrupted":
+            sawTerminal = true
+            if let out = ev.string("output"), !out.isEmpty, assistantIndex == nil {
+                items.append(ChatItem(kind: .assistant, text: out))
+            }
+            if ev.name != "run.completed" { items.append(ChatItem(kind: .notice, text: ev.string("error") ?? "Stopped.")) }
+            assistantIndex = nil
         default: break
         }
-        assistantIndex = nil
+    }
+
+    private func continuationHistory() async throws -> [[String: String]]? {
+        guard let origin = Continuations.origin(of: session.id) else { return nil }
+        let msgs = try await api.messages(origin) + ((try? await api.messages(session.id)) ?? [])
+        var history: [[String: String]] = []
+        for m in msgs {
+            let role: String, text: String
+            switch m.role {
+            case "user": role = "user"; text = m.text
+            case "assistant": role = "assistant"; text = m.text
+            case "tool": role = "assistant"; text = "[\(m.toolName ?? "tool") result]\n" + String(m.text.prefix(1500))
+            default: continue
+            }
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            if let last = history.last, last["role"] == role {
+                history[history.count - 1]["content"] = (last["content"] ?? "") + "\n\n" + text
+            } else { history.append(["role": role, "content": text]) }
+        }
+        var total = 0, keep = history.count
+        for i in stride(from: history.count - 1, through: 0, by: -1) {
+            total += history[i]["content"]?.count ?? 0
+            if total > 150_000 { break }
+            keep = i
+        }
+        history = Array(history[keep...])
+        while let f = history.first, f["role"] != "user" { history.removeFirst() }
+        return history
     }
 }
 
@@ -286,26 +436,31 @@ struct ChatView: View {
     @State private var draft = ""
     @FocusState private var focused: Bool
 
-    init(session: SessionInfo, api: HermesAPI) {
-        _model = StateObject(wrappedValue: ChatModel(api: api, session: session))
+    init(session: SessionInfo, api: HermesAPI, gateway: GatewaySocket?) {
+        _model = StateObject(wrappedValue: ChatModel(api: api, gateway: gateway, session: session))
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            if let s = model.liveState {
+                Text(s).font(.caption).foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity).padding(6).background(Color.orange.opacity(0.1))
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         if model.loadingHistory { ProgressView().frame(maxWidth: .infinity) }
                         ForEach(model.items) { item in
-                            ChatRow(item: item) { approval, choice in model.answer(approval, choice: choice) }
+                            ChatRow(item: item,
+                                    onApproval: { a, c in model.answer(a, choice: c) },
+                                    onClarify: { q, t in model.answer(q, with: t) })
                                 .id(item.id)
                         }
                         if let s = model.status {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
-                                Text(s).font(.footnote).foregroundStyle(.secondary)
+                                Text(s).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                             }
-                            .id("status")
                             .padding(.leading, 4)
                         }
                         Color.clear.frame(height: 1).id("bottom")
@@ -318,10 +473,11 @@ struct ChatView: View {
                     withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
                 .onChange(of: model.status) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
+                .onChange(of: model.loadingHistory) { _, loading in if !loading { proxy.scrollTo("bottom", anchor: .bottom) } }
             }
             Divider()
             HStack(alignment: .bottom, spacing: 8) {
-                TextField(model.session.isPhoneChat ? "Message Hermes" : "Continue on phone…", text: $draft, axis: .vertical)
+                TextField("Message Hermes", text: $draft, axis: .vertical)
                     .lineLimit(1...6)
                     .focused($focused)
                     .padding(.horizontal, 12)
@@ -348,13 +504,16 @@ struct ChatView: View {
         }
         .navigationTitle(model.session.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
-        .task { await model.loadHistory() }
+        .task { await model.open() }
+        .onDisappear { model.close() }
     }
 }
 
 struct ChatRow: View {
     let item: ChatItem
     let onApproval: (PendingApproval, String) -> Void
+    let onClarify: (PendingClarify, String) -> Void
+    @State private var clarifyText = ""
 
     var body: some View {
         switch item.kind {
@@ -420,6 +579,26 @@ struct ChatRow: View {
             }
             .padding(12)
             .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+        case .clarify(let q):
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Hermes asks", systemImage: "questionmark.bubble.fill")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(Theme.accent)
+                Text(q.question).font(.callout)
+                ForEach(q.choices, id: \.self) { c in
+                    Button(c) { onClarify(q, c) }.buttonStyle(.bordered).font(.footnote)
+                }
+                HStack {
+                    TextField("Your answer", text: $clarifyText, axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Send") { onClarify(q, clarifyText) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(clarifyText.isEmpty)
+                }
+                .font(.footnote)
+            }
+            .padding(12)
+            .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
         case .notice:
             Text(item.text).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .center)
         case .error:

@@ -6,25 +6,37 @@ final class AppState: ObservableObject {
     @Published var creds: Credentials?
     @Published var unlocked = false
     @Published var lockError: String?
+    /// One shared live connection to the gateway (the protocol Hermes Desktop uses).
+    @Published private(set) var gateway: GatewaySocket?
 
     var api: HermesAPI? { creds.map(HermesAPI.init) }
 
     init() {
-        creds = Keychain.load()
+        let saved = Keychain.load()
+        // A v1 pairing has no live-session token: send the user back to pairing.
+        creds = (saved?.hasLiveToken ?? false) ? saved : nil
+        gateway = creds.map(GatewaySocket.init)
     }
 
     func pair(_ new: Credentials) throws {
         try Keychain.save(new)
+        gateway?.disconnect()
         creds = new
+        gateway = GatewaySocket(creds: new)
         unlocked = true
     }
 
     func unpair() {
         Keychain.delete()
+        gateway?.disconnect()
+        gateway = nil
         creds = nil
     }
 
-    func lock() { unlocked = false }
+    func lock() {
+        unlocked = false
+        gateway?.disconnect()   // no open socket while locked / backgrounded
+    }
 
     /// Layer 0: the app itself needs Face ID / Touch ID or the phone passcode to open.
     func unlock() {
