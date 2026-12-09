@@ -42,16 +42,28 @@ final class ChatModel: ObservableObject {
         loadingHistory = true
         defer { loadingHistory = false }
         do {
-            let msgs = try await api.messages(session.id)
-            items = msgs.map { m in
-                switch m.role {
-                case "user": return ChatItem(kind: .user, text: m.text)
-                case "tool": return ChatItem(kind: .tool(name: m.toolName ?? "tool", state: .done), text: "")
-                default: return ChatItem(kind: .assistant, text: m.text)
+            if let origin = Continuations.origin(of: session.id) {
+                // Phone copy of a PC chat: show the PC transcript first, then this copy's turns.
+                let pc = try await api.messages(origin)
+                items = pc.map(Self.item) + [ChatItem(kind: .notice, text: "Continued on phone")]
+                items += try await api.messages(session.id).map(Self.item)
+            } else {
+                items = try await api.messages(session.id).map(Self.item)
+                if !session.isPhoneChat && !items.isEmpty {
+                    items.append(ChatItem(kind: .notice,
+                        text: "\(session.sourceLabel) chat — sending a message continues it on your phone as a copy."))
                 }
             }
         } catch {
             items.append(ChatItem(kind: .error, text: error.localizedDescription))
+        }
+    }
+
+    private static func item(_ m: HistoryMessage) -> ChatItem {
+        switch m.role {
+        case "user": return ChatItem(kind: .user, text: m.text)
+        case "tool": return ChatItem(kind: .tool(name: m.toolName ?? "tool", state: .done), text: "")
+        default: return ChatItem(kind: .assistant, text: m.text)
         }
     }
 
@@ -66,12 +78,22 @@ final class ChatModel: ObservableObject {
         assistantIndex = nil
         streamTask = Task {
             do {
-                if isFirst && (session.title ?? "").isEmpty {
+                // A PC chat can't take new turns over the API: continue it as a phone copy that
+                // carries the PC transcript as context. The PC chat itself is never modified.
+                if !session.isPhoneChat {
+                    let originId = session.id
+                    let copy = try await api.createSession(title: "📱 " + String(session.displayTitle.prefix(60)))
+                    Continuations.set(copy.id, origin: originId)
+                    session = copy
+                    items.insert(ChatItem(kind: .notice, text: "Continuing on your phone as a copy — the PC chat is unchanged."),
+                                 at: max(items.count - 1, 0))
+                } else if isFirst && (session.title ?? "").isEmpty {
                     let title = String(trimmed.prefix(48))
                     try? await api.renameSession(session.id, title: title)
                     session.title = title
                 }
-                let id = try await api.startRun(sessionId: session.id, input: trimmed)
+                let history = try await continuationHistory()
+                let id = try await api.startRun(sessionId: session.id, input: trimmed, history: history)
                 runId = id
                 status = "Thinking…"
                 try await consume(runId: id)
@@ -88,6 +110,48 @@ final class ChatModel: ObservableObject {
             status = nil
             runId = nil
         }
+    }
+
+    /// For a phone copy of a PC chat: PC transcript + this copy's own turns, as text-only context.
+    /// Hermes doesn't store history passed with a run, so it's rebuilt and resent every turn.
+    /// Capped to the most recent ~150k characters so long PC chats still fit the model's context.
+    private func continuationHistory() async throws -> [[String: String]]? {
+        guard let origin = Continuations.origin(of: session.id) else { return nil }
+        var msgs = try await api.messages(origin)
+        msgs += (try? await api.messages(session.id)) ?? []
+        // Text-only context. Tool results are folded in (truncated) as assistant notes so the model
+        // knows what actually ran; consecutive same-role turns are merged so roles alternate.
+        var history: [[String: String]] = []
+        for m in msgs {
+            let role: String
+            let text: String
+            switch m.role {
+            case "user": role = "user"; text = m.text
+            case "assistant": role = "assistant"; text = m.text
+            case "tool":
+                role = "assistant"
+                let body = m.text.count > 1500 ? String(m.text.prefix(1500)) + " …[truncated]" : m.text
+                text = "[\(m.toolName ?? "tool") result]\n" + body
+            default: continue
+            }
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            if let last = history.last, last["role"] == role {
+                history[history.count - 1]["content"] = (last["content"] ?? "") + "\n\n" + text
+            } else {
+                history.append(["role": role, "content": text])
+            }
+        }
+        var total = 0
+        var keepFrom = history.count
+        for i in stride(from: history.count - 1, through: 0, by: -1) {
+            total += history[i]["content"]?.count ?? 0
+            if total > 150_000 { break }
+            keepFrom = i
+        }
+        history = Array(history[keepFrom...])
+        // Must start with a user turn.
+        while let first = history.first, first["role"] != "user" { history.removeFirst() }
+        return history
     }
 
     func stop() {
@@ -257,7 +321,7 @@ struct ChatView: View {
             }
             Divider()
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Message Hermes", text: $draft, axis: .vertical)
+                TextField(model.session.isPhoneChat ? "Message Hermes" : "Continue on phone…", text: $draft, axis: .vertical)
                     .lineLimit(1...6)
                     .focused($focused)
                     .padding(.horizontal, 12)

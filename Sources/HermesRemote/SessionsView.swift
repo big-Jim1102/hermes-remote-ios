@@ -1,17 +1,48 @@
 import SwiftUI
 
+enum ChatFilter: String, CaseIterable, Identifiable {
+    case all = "All", desktop = "Desktop", phone = "Phone", other = "Other"
+    var id: String { rawValue }
+
+    func matches(_ s: SessionInfo) -> Bool {
+        switch self {
+        case .all: return true
+        case .desktop: return s.source == "local"
+        case .phone: return s.isPhoneChat
+        case .other: return s.source != "local" && !s.isPhoneChat
+        }
+    }
+}
+
 struct SessionsView: View {
     @EnvironmentObject var state: AppState
     @State private var sessions: [SessionInfo] = []
     @State private var loading = false
+    @State private var hasMore = false
     @State private var error: String?
     @State private var path: [SessionInfo] = []
     @State private var showSettings = false
     @State private var connected: Bool?
+    @State private var filter: ChatFilter = .all
+    @State private var search = ""
+
+    private var shown: [SessionInfo] {
+        sessions.filter { s in
+            filter.matches(s) && (search.isEmpty || s.displayTitle.localizedCaseInsensitiveContains(search))
+        }
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
             List {
+                Section {
+                    Picker("Show", selection: $filter) {
+                        ForEach(ChatFilter.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
+                }
                 if let error {
                     Section {
                         Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -20,29 +51,27 @@ struct SessionsView: View {
                     }
                 }
                 Section {
-                    ForEach(sessions) { s in
-                        NavigationLink(value: s) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(s.displayTitle).lineLimit(1).font(.body.weight(.medium))
-                                if let t = s.lastActive {
-                                    Text(Date(timeIntervalSince1970: t), style: .relative)
-                                        .font(.caption).foregroundStyle(.secondary)
-                                    + Text(" ago").font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
+                    ForEach(shown) { s in
+                        NavigationLink(value: s) { SessionRow(session: s) }
+                            .deleteDisabled(!s.isPhoneChat)   // never delete PC chats from the phone
                     }
                     .onDelete(perform: delete)
-                } header: {
-                    if !sessions.isEmpty { Text("Chats") }
+                    if hasMore && search.isEmpty {
+                        Button {
+                            Task { await load(more: true) }
+                        } label: {
+                            HStack { Spacer(); if loading { ProgressView() } else { Text("Load older chats") }; Spacer() }
+                        }
+                    }
                 }
-                if sessions.isEmpty && !loading && error == nil {
+                if shown.isEmpty && !loading && error == nil {
                     Section {
-                        Text("No chats yet. Tap ✏️ to start one.").foregroundStyle(.secondary)
+                        Text(sessions.isEmpty ? "No chats yet. Tap ✏️ to start one." : "No chats match.")
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
+            .searchable(text: $search, prompt: "Search chats")
             .navigationTitle("Hermes")
             .navigationDestination(for: SessionInfo.self) { s in
                 ChatView(session: s, api: state.api!)
@@ -65,16 +94,24 @@ struct SessionsView: View {
             .refreshable { await load() }
             .overlay { if loading && sessions.isEmpty { ProgressView() } }
             .task { await load() }
+            .onAppear { if !sessions.isEmpty { Task { await load() } } }   // refresh when coming back from a chat
             .sheet(isPresented: $showSettings) { SettingsView() }
         }
     }
 
-    private func load() async {
-        guard let api = state.api else { return }
+    private func load(more: Bool = false) async {
+        guard let api = state.api, !loading else { return }
         loading = true
         defer { loading = false }
         do {
-            sessions = try await api.listSessions()
+            let page = try await api.listSessions(offset: more ? sessions.count : 0)
+            if more {
+                let known = Set(sessions.map(\.id))
+                sessions += page.sessions.filter { !known.contains($0.id) }
+            } else {
+                sessions = page.sessions
+            }
+            hasMore = page.hasMore
             error = nil
             connected = true
         } catch {
@@ -98,11 +135,41 @@ struct SessionsView: View {
 
     private func delete(_ offsets: IndexSet) {
         guard let api = state.api else { return }
-        let doomed = offsets.map { sessions[$0] }
-        sessions.remove(atOffsets: offsets)
+        let doomed = offsets.map { shown[$0] }.filter(\.isPhoneChat)
+        sessions.removeAll { s in doomed.contains { $0.id == s.id } }
         Task {
-            for s in doomed { try? await api.deleteSession(s.id) }
+            for s in doomed {
+                try? await api.deleteSession(s.id)
+                Continuations.remove(s.id)
+            }
         }
+    }
+}
+
+struct SessionRow: View {
+    let session: SessionInfo
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: session.sourceIcon)
+                .font(.footnote)
+                .foregroundStyle(session.isPhoneChat ? Theme.accent : .secondary)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(session.displayTitle).lineLimit(1).font(.body.weight(.medium))
+                HStack(spacing: 4) {
+                    Text(session.sourceLabel)
+                    if let t = session.lastActive {
+                        Text("·")
+                        Text(Date(timeIntervalSince1970: t), style: .relative)
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 

@@ -21,11 +21,59 @@ struct SessionInfo: Identifiable, Hashable {
     var preview: String?
     var lastActive: Double?
     var messageCount: Int?
+    var source: String = "api_server"
 
     var displayTitle: String {
         if let t = title, !t.isEmpty { return t }
         if let p = preview, !p.isEmpty { return p }
         return "New chat"
+    }
+
+    /// Only API-server (phone) chats accept new turns over the API; PC chats are read-only there.
+    var isPhoneChat: Bool { source == "api_server" }
+
+    var sourceLabel: String {
+        switch source {
+        case "api_server": return "Phone"
+        case "local": return "Desktop"
+        case "tui", "cli": return "Terminal"
+        case "oneshot": return "One-shot"
+        case "cron": return "Cron"
+        default: return source.capitalized
+        }
+    }
+
+    var sourceIcon: String {
+        switch source {
+        case "api_server": return "iphone"
+        case "local": return "desktopcomputer"
+        case "tui", "cli": return "terminal"
+        case "cron": return "clock"
+        case "telegram", "discord", "slack", "whatsapp", "signal": return "bubble.left.and.bubble.right"
+        default: return "sparkles"
+        }
+    }
+}
+
+/// Phone chats that continue a PC chat. Hermes doesn't persist history passed with a run, so the
+/// app resends the PC chat's transcript on every turn. Only session IDs live here (not secret).
+enum Continuations {
+    private static let key = "continuations.v1"
+
+    static func origin(of phoneSession: String) -> String? {
+        (UserDefaults.standard.dictionary(forKey: key) as? [String: String])?[phoneSession]
+    }
+
+    static func set(_ phoneSession: String, origin: String) {
+        var map = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+        map[phoneSession] = origin
+        UserDefaults.standard.set(map, forKey: key)
+    }
+
+    static func remove(_ phoneSession: String) {
+        var map = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+        map.removeValue(forKey: phoneSession)
+        UserDefaults.standard.set(map, forKey: key)
     }
 }
 
@@ -126,25 +174,31 @@ final class HermesAPI {
 
     // MARK: Sessions
 
-    func listSessions() async throws -> [SessionInfo] {
-        let obj = try await json("/api/sessions?source=api_server&limit=100")
+    /// All top-level chats from every surface (desktop, terminal, phone, messaging), newest first.
+    func listSessions(offset: Int = 0, limit: Int = 50) async throws -> (sessions: [SessionInfo], hasMore: Bool) {
+        let obj = try await json("/api/sessions?limit=\(limit)&offset=\(offset)")
         let rows = obj["data"] as? [[String: Any]] ?? []
-        return rows.compactMap { r in
+        let sessions: [SessionInfo] = rows.compactMap { r in
             guard let id = r["id"] as? String else { return nil }
             if (r["hidden"] as? Bool) == true || (r["archived"] as? Bool) == true { return nil }
+            if let parent = r["parent_session_id"] as? String, !parent.isEmpty { return nil }  // sub-agents
             return SessionInfo(id: id, title: r["title"] as? String, preview: r["preview"] as? String,
                                lastActive: Self.number(r["last_active"]) ?? Self.number(r["started_at"]),
-                               messageCount: r["message_count"] as? Int)
+                               messageCount: r["message_count"] as? Int,
+                               source: (r["source"] as? String) ?? "api_server")
         }
+        return (sessions, (obj["has_more"] as? Bool) ?? false)
     }
 
-    func createSession() async throws -> SessionInfo {
-        let obj = try await json("/api/sessions", method: "POST", body: ["source": "api_server"])
+    func createSession(title: String? = nil) async throws -> SessionInfo {
+        var body: [String: Any] = ["source": "api_server"]
+        if let title { body["title"] = title }
+        let obj = try await json("/api/sessions", method: "POST", body: body)
         guard let s = obj["session"] as? [String: Any], let id = s["id"] as? String else {
             throw APIError(status: 0, message: "Unexpected reply creating a chat")
         }
-        return SessionInfo(id: id, title: s["title"] as? String, preview: nil, lastActive: Date().timeIntervalSince1970,
-                           messageCount: 0)
+        return SessionInfo(id: id, title: (s["title"] as? String) ?? title, preview: nil,
+                           lastActive: Date().timeIntervalSince1970, messageCount: 0)
     }
 
     func renameSession(_ id: String, title: String) async throws {
@@ -169,8 +223,11 @@ final class HermesAPI {
 
     // MARK: Runs
 
-    func startRun(sessionId: String, input: String) async throws -> String {
-        let obj = try await json("/v1/runs", method: "POST", body: ["input": input, "session_id": sessionId])
+    /// `history` (when given) is the full context for this turn — used for phone copies of PC chats.
+    func startRun(sessionId: String, input: String, history: [[String: String]]? = nil) async throws -> String {
+        var body: [String: Any] = ["input": input, "session_id": sessionId]
+        if let history, !history.isEmpty { body["conversation_history"] = history }
+        let obj = try await json("/v1/runs", method: "POST", body: body)
         guard let runId = obj["run_id"] as? String else { throw APIError(status: 0, message: "No run id returned") }
         return runId
     }
