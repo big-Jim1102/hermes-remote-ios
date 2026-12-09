@@ -15,7 +15,17 @@
       "iconURL": "https://raw.githubusercontent.com/big-Jim1102/hermes-remote-ios/main/Resources/AppIcon.png",
       "tintColor": "#FABD40",
       "category": "utilities",
-      "versions": [],
+      "versions": [
+        {
+          "version": "1.0.0",
+          "buildVersion": "2",
+          "date": "2026-12-09",
+          "localizedDescription": "First release: pairing by QR, app lock, streaming chat, tool activity, approvals, chat history.",
+          "downloadURL": "https://github.com/big-Jim1102/hermes-remote-ios/releases/download/v1.0.0/HermesRemote.ipa",
+          "size": 998654,
+          "minOSVersion": "17.0"
+        }
+      ],
       "appPermissions": {
         "entitlements": [],
         "privacy": {
