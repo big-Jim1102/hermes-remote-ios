@@ -17,6 +17,15 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "2.1.0",
+          "buildVersion": "7",
+          "date": "2026-12-10",
+          "localizedDescription": "Chat settings: tap the model under a chat's title (or \u22ef \u2192 Model & settings) to switch model, thinking effort, fast mode, YOLO, approvals mode and personality, and to see context and token usage. \u22ef menu: rename, compress, branch, archive, delete. While Hermes is replying, type a message and tap the \u21aa button to steer it without stopping it. No re-pair needed.",
+          "downloadURL": "https://github.com/big-Jim1102/hermes-remote-ios/releases/download/v2.1.0/HermesRemote.ipa",
+          "size": 2038902,
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "2.0.0",
           "buildVersion": "5",
           "date": "2026-12-09",
