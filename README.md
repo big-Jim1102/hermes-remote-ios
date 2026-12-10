@@ -7,6 +7,10 @@ A small SwiftUI app for controlling a [Hermes Agent](https://github.com/NousRese
 - Approve or deny risky commands, and answer Hermes's questions from the phone
 - Stop a running turn
 - New chats started on the phone show up in the Desktop sidebar
+- Per-chat model picker (every provider you've set up), thinking effort, fast mode and YOLO
+- Approvals mode and personality, plus context and token usage
+- Rename, compress, branch, archive or delete a chat
+- Steer Hermes mid-reply without stopping it
 
 ## Security model
 

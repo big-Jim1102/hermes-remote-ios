@@ -74,7 +74,12 @@ struct SessionsView: View {
             .searchable(text: $search, prompt: "Search chats")
             .navigationTitle("Hermes")
             .navigationDestination(for: SessionInfo.self) { s in
-                ChatView(session: s, api: state.api!, gateway: state.gateway)
+                ChatView(session: s, api: state.api!, gateway: state.gateway) { childId in
+                    let child = SessionInfo(id: childId, title: nil, preview: nil,
+                                            lastActive: Date().timeIntervalSince1970, messageCount: nil, source: "local")
+                    sessions.insert(child, at: 0)
+                    path.append(child)
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

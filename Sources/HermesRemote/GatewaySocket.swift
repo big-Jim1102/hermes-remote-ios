@@ -3,7 +3,20 @@ import Foundation
 struct GatewayError: LocalizedError {
     let code: Int
     let message: String
-    var errorDescription: String? { message.isEmpty ? "Gateway error \(code)" : "\(message) (\(code))" }
+    var data: [String: Any] = [:]
+    var reason: String? { data["reason"] as? String }
+    var errorDescription: String? { GatewayError.friendly(reason ?? message) ?? (message.isEmpty ? "Gateway error \(code)" : "\(message) (\(code))") }
+
+    static func friendly(_ r: String) -> String? {
+        switch r {
+        case "session_busy": return "Hermes is busy with a reply. Try again when it finishes."
+        case "fast_unavailable": return "Fast mode isn't available for this model."
+        case "unknown_personality": return "That personality doesn't exist."
+        case "permission_denied": return "Not allowed from this device."
+        case "revision_conflict", "stale_generation": return "The chat changed on another device. Try again."
+        default: return nil
+        }
+    }
 }
 
 /// One live-session event from the gateway (`{"method":"event","params":{type, session_id, payload, ...}}`).
@@ -171,9 +184,10 @@ final class GatewaySocket: NSObject, ObservableObject {
         guard let msg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
         if let id = msg["id"] as? Int, let cont = pending.removeValue(forKey: id) {
             if let err = msg["error"] as? [String: Any] {
-                let reason = ((err["data"] as? [String: Any])?["reason"] as? String)
+                let data = (err["data"] as? [String: Any]) ?? [:]
                 cont.resume(throwing: GatewayError(code: err["code"] as? Int ?? -1,
-                                                   message: reason ?? (err["message"] as? String) ?? ""))
+                                                   message: (data["reason"] as? String) ?? (err["message"] as? String) ?? "",
+                                                   data: data))
             } else {
                 cont.resume(returning: (msg["result"] as? [String: Any]) ?? [:])
             }

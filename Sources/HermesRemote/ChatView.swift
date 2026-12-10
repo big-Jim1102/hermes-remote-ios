@@ -41,8 +41,13 @@ final class ChatModel: ObservableObject {
     var session: SessionInfo
 
     // Live (gateway) state
-    private var runtimeId: String?
+    private(set) var runtimeId: String?
     private var generation: Int?
+    private var revision: Int?
+    /// Model / effort / fast / yolo / title / usage of the live session (session.info + usage events).
+    @Published var live = LiveInfo()
+    @Published var gone = false
+    var isLive: Bool { runtimeId != nil }
     private var listener: UUID?
     private var reconnectListener: UUID?
     private var assistantIndex: Int?
@@ -112,6 +117,8 @@ final class ChatModel: ObservableObject {
             let r = try await gateway.call("session.resume", ["session_id": session.id, "omit_messages": true], timeout: 45)
             runtimeId = r["session_id"] as? String
             generation = r["execution_generation"] as? Int
+            revision = r["revision"] as? Int
+            if let info = r["info"] as? [String: Any] { live.merge(info) }
             liveState = nil
             let isRunning = (r["running"] as? Bool) ?? false
             running = isRunning
@@ -267,6 +274,10 @@ final class ChatModel: ObservableObject {
         guard let rid = runtimeId, ev.sessionId == rid else { return }
         if let g = ev.generation { generation = g }
         switch ev.type {
+        case "session.info":
+            live.merge(ev.payload)
+        case "session.usage":
+            live.mergeUsage(ev.payload)
         case "message.start":
             running = true
             if status == nil || status == "Sending…" { status = "Thinking…" }
@@ -348,6 +359,155 @@ final class ChatModel: ObservableObject {
         } else {
             items.append(ChatItem(kind: .assistant, text: delta))
             assistantIndex = items.count - 1
+        }
+    }
+
+    // MARK: Settings & chat actions (live chats only)
+
+    private func requireLive() throws -> (String, GatewaySocket) {
+        guard let rid = runtimeId, let gateway else {
+            throw GatewayError(code: 0, message: "This chat isn't connected live.")
+        }
+        return (rid, gateway)
+    }
+
+    /// Revision-fenced `session.mutate`, retried once at the fresh fences if another device moved the chat.
+    @discardableResult
+    func mutate(_ op: String, _ payload: [String: Any]) async throws -> [String: Any] {
+        let (rid, gateway) = try requireLive()
+        func attempt() async throws -> [String: Any] {
+            try await gateway.call("session.mutate", [
+                "session_id": rid, "request_id": UUID().uuidString.lowercased(),
+                "expected_revision": revision ?? 0, "expected_generation": generation ?? 0,
+                "operation": op, "payload": payload,
+            ], timeout: op == "compress" ? 180 : 45)
+        }
+        var out: [String: Any]
+        do {
+            out = try await attempt()
+        } catch let e as GatewayError where e.reason == "revision_conflict" || e.reason == "stale_generation" {
+            if let r = e.data["revision"] as? Int { revision = r }
+            if let g = e.data["execution_generation"] as? Int { generation = g }
+            out = try await attempt()
+        }
+        if let r = out["revision"] as? Int { revision = r }
+        if let g = out["execution_generation"] as? Int { generation = g }
+        return out
+    }
+
+    enum PickResult { case applied, deferred, needsConfirm(message: String, token: String) }
+
+    func setModel(_ model: String, provider: String, confirm: String? = nil) async throws -> PickResult {
+        var payload: [String: Any] = ["model": model, "provider": provider]
+        if let confirm { payload["confirm"] = confirm }
+        let out = try await mutate("model", payload)
+        if (out["status"] as? String) == "confirmation_required" {
+            return .needsConfirm(message: (out["confirm_message"] as? String) ?? "This model is expensive. Use it anyway?",
+                                 token: (out["confirm"] as? String) ?? "")
+        }
+        live.model = (out["model"] as? String) ?? model
+        live.provider = (out["provider"] as? String) ?? provider
+        if let eff = out["effort"] as? String { live.effort = eff }
+        return (out["status"] as? String) == "deferred" ? .deferred : .applied
+    }
+
+    func setEffort(_ level: String) async throws -> PickResult {
+        let out = try await mutate("reasoning", ["effort": level])
+        live.effort = (out["effort"] as? String) ?? level
+        return (out["status"] as? String) == "deferred" ? .deferred : .applied
+    }
+
+    private func configSet(_ key: String, _ value: String, session: Bool = true) async throws -> [String: Any] {
+        let (rid, gateway) = try requireLive()
+        var params: [String: Any] = ["key": key, "value": value]
+        if session { params["session_id"] = rid }
+        return try await gateway.call("config.set", params)
+    }
+
+    func setFast(_ on: Bool) async throws {
+        let out = try await configSet("fast", on ? "fast" : "normal")
+        live.fast = (out["value"] as? String).map { $0 != "normal" } ?? on
+    }
+
+    func setYolo(_ on: Bool) async throws {
+        let out = try await configSet("yolo", on ? "on" : "off")
+        live.yolo = (out["value"] as? String).map { $0 == "1" || $0 == "on" || $0 == "true" } ?? on
+    }
+
+    func approvalsMode() async -> String? {
+        guard let gateway else { return nil }
+        return (try? await gateway.call("config.get", ["key": "approvals.mode"]))?["value"] as? String
+    }
+
+    func setApprovalsMode(_ mode: String) async throws -> String {
+        let out = try await configSet("approvals.mode", mode, session: false)
+        return (out["value"] as? String) ?? mode
+    }
+
+    func setPersonality(_ name: String) async throws {
+        _ = try await configSet("personality", name, session: false)
+        live.personality = name
+    }
+
+    func modelOptions() async throws -> [ProviderOption] {
+        let (rid, gateway) = try requireLive()
+        let out = try await gateway.call("model.options", ["session_id": rid], timeout: 45)
+        return ((out["providers"] as? [[String: Any]]) ?? []).compactMap(ProviderOption.init)
+    }
+
+    func rename(_ title: String) async throws {
+        let out = try await mutate("rename", ["title": title])
+        live.title = (out["title"] as? String) ?? title
+        session.title = live.title
+    }
+
+    func compress() async throws -> String {
+        status = "Compressing…"
+        defer { status = nil }
+        let out = try await mutate("compress", [:])
+        if (out["status"] as? String) == "noop" { return "Nothing to compress yet: this chat is still short." }
+        await reloadHistory()
+        if let b = out["before_tokens"] as? Int, let a = out["after_tokens"] as? Int {
+            return "Compressed: \(b.formatted()) → \(a.formatted()) tokens"
+        }
+        return (out["message"] as? String) ?? "Compressed."
+    }
+
+    /// New chat that shares this chat's history so far. Returns the child's stored id.
+    func branch() async throws -> String {
+        let out = try await mutate("branch", [:])
+        guard let child = (out["branched_session_id"] as? String) ?? (out["session_id"] as? String) else {
+            throw GatewayError(code: 0, message: "No branch id returned")
+        }
+        return child
+    }
+
+    func archive() async throws {
+        try await mutate("archive", ["archived": true])
+        gone = true
+    }
+
+    func delete() async throws {
+        try await mutate("delete", [:])
+        gone = true
+    }
+
+    /// Nudge the running turn without stopping it (lands in the next tool result).
+    func steer(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let rid = runtimeId, let gateway else { return }
+        items.append(ChatItem(kind: .notice, text: "Steer: \(trimmed)"))
+        Task {
+            do {
+                let out = try await gateway.call("session.steer", [
+                    "session_id": rid, "text": trimmed, "execution_generation": generation ?? 0,
+                ])
+                if (out["status"] as? String) == "rejected" {
+                    items.append(ChatItem(kind: .error, text: "Steer wasn't delivered (the turn had already finished)."))
+                }
+            } catch {
+                items.append(ChatItem(kind: .error, text: "Steer failed: \(error.localizedDescription)"))
+            }
         }
     }
 
@@ -435,16 +595,40 @@ struct ChatView: View {
     @StateObject private var model: ChatModel
     @State private var draft = ""
     @FocusState private var focused: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var showSettings = false
+    @State private var renaming = false
+    @State private var newTitle = ""
+    @State private var confirmDelete = false
+    @State private var actionNote: String?
+    private let openChat: ((String) -> Void)?
 
-    init(session: SessionInfo, api: HermesAPI, gateway: GatewaySocket?) {
+    init(session: SessionInfo, api: HermesAPI, gateway: GatewaySocket?, openChat: ((String) -> Void)? = nil) {
         _model = StateObject(wrappedValue: ChatModel(api: api, gateway: gateway, session: session))
+        self.openChat = openChat
     }
 
-    var body: some View {
+    private var steering: Bool { model.running && model.isLive }
+
+    private func act(_ op: @escaping () async throws -> String?) {
+        Task {
+            do { actionNote = try await op() } catch { actionNote = error.localizedDescription }
+        }
+    }
+
+    var body: some View { decorate(mainContent) }
+
+    private var mainContent: some View {
         VStack(spacing: 0) {
             if let s = model.liveState {
                 Text(s).font(.caption).foregroundStyle(.orange)
                     .frame(maxWidth: .infinity).padding(6).background(Color.orange.opacity(0.1))
+            }
+            if let n = actionNote {
+                Text(n).font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity).padding(6).background(Theme.card)
+                    .onTapGesture { actionNote = nil }
+                    .task(id: n) { try? await Task.sleep(nanoseconds: 4_000_000_000); if actionNote == n { actionNote = nil } }
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -477,17 +661,27 @@ struct ChatView: View {
             }
             Divider()
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Message Hermes", text: $draft, axis: .vertical)
+                TextField(steering ? "Steer Hermes (doesn't stop it)" : "Message Hermes", text: $draft, axis: .vertical)
                     .lineLimit(1...6)
                     .focused($focused)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
                 if model.running {
-                    Button { model.stop() } label: {
-                        Image(systemName: "stop.circle.fill").font(.system(size: 32))
+                    if steering && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            model.steer(draft)
+                            draft = ""
+                        } label: {
+                            Image(systemName: "arrow.uturn.right.circle.fill").font(.system(size: 32))
+                        }
+                        .tint(Theme.accent)
+                    } else {
+                        Button { model.stop() } label: {
+                            Image(systemName: "stop.circle.fill").font(.system(size: 32))
+                        }
+                        .tint(.red)
                     }
-                    .tint(.red)
                 } else {
                     Button {
                         model.send(draft)
@@ -502,10 +696,82 @@ struct ChatView: View {
             .padding(.vertical, 8)
             .background(.bar)
         }
-        .navigationTitle(model.session.displayTitle)
-        .navigationBarTitleDisplayMode(.inline)
-        .task { await model.open() }
-        .onDisappear { model.close() }
+    }
+
+    @ToolbarContentBuilder
+    private var chatToolbar: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            Button { if model.isLive { showSettings = true } } label: {
+                VStack(spacing: 0) {
+                    Text(model.live.title ?? model.session.displayTitle).font(.headline).lineLimit(1)
+                    if model.isLive && !model.live.chip.isEmpty {
+                        HStack(spacing: 3) {
+                            Text(model.live.chip)
+                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(model.live.yolo ? .red : .secondary)
+                        .lineLimit(1)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            chatMenu
+        }
+    }
+
+    private var chatMenu: some View {
+        Menu {
+            Button { showSettings = true } label: { Label("Model & settings", systemImage: "slider.horizontal.3") }
+            Button {
+                newTitle = model.live.title ?? model.session.title ?? ""
+                renaming = true
+            } label: { Label("Rename", systemImage: "pencil") }
+            Button {
+                act { try await model.compress() }
+            } label: { Label("Compress context", systemImage: "arrow.down.right.and.arrow.up.left") }
+            .disabled(model.running)
+            Button {
+                act {
+                    let child = try await model.branch()
+                    openChat?(child)
+                    return "Branched into a new chat"
+                }
+            } label: { Label("Branch into new chat", systemImage: "arrow.triangle.branch") }
+            .disabled(model.running)
+            Divider()
+            Button {
+                act { try await model.archive(); return nil }
+            } label: { Label("Archive", systemImage: "archivebox") }
+            Button(role: .destructive) { confirmDelete = true } label: { Label("Delete chat", systemImage: "trash") }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .disabled(!model.isLive)
+    }
+
+    private func decorate<V: View>(_ content: V) -> some View {
+        content
+            .navigationTitle(model.live.title ?? model.session.displayTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { chatToolbar }
+            .sheet(isPresented: $showSettings) { ChatSettingsView(model: model) }
+            .alert("Rename chat", isPresented: $renaming) {
+                TextField("Title", text: $newTitle)
+                Button("Save") {
+                    let t = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty { act { try await model.rename(t); return "Renamed" } }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+            .confirmationDialog("Delete this chat on all devices?", isPresented: $confirmDelete, titleVisibility: .visible) {
+                Button("Delete", role: .destructive) { act { try await model.delete(); return nil } }
+            }
+            .onChange(of: model.gone) { _, gone in if gone { dismiss() } }
+            .task { await model.open() }
+            .onDisappear { model.close() }
     }
 }
 
